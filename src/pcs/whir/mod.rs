@@ -76,6 +76,13 @@ impl WhirCommitment {
     pub fn compressed_size(&self) -> usize {
         self.transcript.narg_string.len() + self.transcript.hints.len()
     }
+
+    /// Commitment transcript bytes (used to derive Fiat-Shamir challenges).
+    pub fn transcript_bytes(&self) -> Vec<u8> {
+        let mut out = self.transcript.narg_string.to_vec();
+        out.extend_from_slice(&self.transcript.hints);
+        out
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

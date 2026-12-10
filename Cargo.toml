@@ -34,3 +34,27 @@ path = "benchmarks/das_benchmark.rs"
 [[example]]
 name = "frida_benchmark"
 path = "benchmarks/frida_benchmark.rs"
+
+[[example]]
+name = "consistency_overhead"
+path = "benchmarks/consistency_overhead.rs"
+
+[[example]]
+name = "whir_consistency"
+path = "benchmarks/whir_consistency.rs"
+
+[[example]]
+name = "reconstruction"
+path = "benchmarks/reconstruction.rs"
+
+[[example]]
+name = "arc_parallel"
+path = "benchmarks/arc_parallel.rs"
+
+[[example]]
+name = "pairing_vs_r"
+path = "benchmarks/pairing_vs_r.rs"
+
+[[example]]
+name = "kzg_reconstruction"
+path = "benchmarks/kzg_reconstruction.rs"

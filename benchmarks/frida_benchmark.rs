@@ -256,7 +256,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for client in 0..light_clients {
         let challenge_started = Instant::now();
-        let sample_set = client_sample_set(&mut challenge_rng, domain_size, das_samples);
+        // Client 0 samples from the configured seed directly, as in the BCC and 2D-RS
+        // benchmarks, so the first light client queries the same positions in every scheme.
+        let sample_set = if client == 0 {
+            MasterSampleSet::generate_with_replacement(domain_size, das_samples, sample_seed)
+        } else {
+            client_sample_set(&mut challenge_rng, domain_size, das_samples)
+        };
         challenge_generation += challenge_started.elapsed();
         if client == 0 {
             first_sample_set_digest = Some(sample_set.hash_hex());

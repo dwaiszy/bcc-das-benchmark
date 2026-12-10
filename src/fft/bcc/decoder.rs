@@ -7,6 +7,7 @@ use crate::fft::rs::{fft_erasure_decode, fft_erasure_decode_coeffs};
 use ark_ff::FftField;
 use ark_poly::EvaluationDomain;
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 pub fn decode<F: FftField>(
     code: &FftBlockCirculantCode<F>,
@@ -300,4 +301,112 @@ fn legacy_linear_phase2<F: FftField>(
         }
     }
     crate::archive::legacy_bcc::linalg::solve(matrix, rhs, erased_columns.len())
+}
+
+
+/// Decode one local code (arc) in place if it has between 1 and `rho` erasures.
+/// Returns true if the arc was recovered.
+pub fn decode_local_arc<F: FftField>(
+    code: &FftBlockCirculantCode<F>,
+    local_index: usize,
+    received: &mut [Option<F>],
+) -> bool {
+    let params = *code.params();
+    let points = code.points();
+    let support = params.local_support(local_index);
+    let erasures = count_erasures(&support, received);
+    if !(1..=params.rho).contains(&erasures) {
+        return erasures == 0;
+    }
+    let mut auxiliary = vec![None; points.domain_n.size()];
+    copy_support_to_auxiliary(code, &support, received, &mut auxiliary);
+    match fft_erasure_decode_coeffs(&points.domain_n, params.k0(), points.offset, &auxiliary) {
+        Some(coefficients) => {
+            code.fill_local_support_from_coeffs(local_index, &coefficients, received);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Timing of a decode where each arc (Phase 1) or adjacent pair (Phase 2) is
+/// handled by a different node.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DistributedTiming {
+    /// Sum of all local decodes (one machine doing all the work).
+    pub sequential: Duration,
+    /// Sum over rounds of the slowest local decode in that round.
+    pub critical_path: Duration,
+    pub rounds: usize,
+    pub local_decodes: usize,
+    pub max_symbols_per_node: usize,
+}
+
+/// Algorithm 1 run as rounds: in each round every eligible arc is decoded by
+/// its own node from the same snapshot; results are merged after the round.
+pub fn decode_distributed_timed<F: FftField>(
+    code: &FftBlockCirculantCode<F>,
+    received: &[Option<F>],
+) -> Result<(Vec<F>, DistributedTiming), BcError> {
+    let params = *code.params();
+    let mut state = received.to_vec();
+    let mut timing = DistributedTiming::default();
+    loop {
+        let eligible: Vec<usize> = (0..params.mu)
+            .filter(|&i| (1..=params.rho).contains(&count_erasures(&params.local_support(i), &state)))
+            .collect();
+        if eligible.is_empty() {
+            break;
+        }
+        let snapshot = state.clone();
+        let mut round_max = Duration::ZERO;
+        for i in eligible {
+            let mut local = snapshot.clone();
+            let present = params.local_support(i).iter().filter(|&&p| local[p].is_some()).count();
+            timing.max_symbols_per_node = timing.max_symbols_per_node.max(present);
+            let t = Instant::now();
+            let ok = decode_local_arc(code, i, &mut local);
+            let dt = t.elapsed();
+            timing.sequential += dt;
+            round_max = round_max.max(dt);
+            timing.local_decodes += 1;
+            if ok {
+                for p in params.local_support(i) {
+                    if state[p].is_none() {
+                        state[p] = local[p];
+                    }
+                }
+            }
+        }
+        timing.critical_path += round_max;
+        timing.rounds += 1;
+    }
+    if state.iter().any(Option::is_none) {
+        let pairs: Vec<usize> = (0..params.mu)
+            .filter(|&left| adjacent_pair_is_eligible(code, left, &state))
+            .collect();
+        let snapshot = state.clone();
+        let mut round_max = Duration::ZERO;
+        for left in pairs {
+            let mut local = snapshot.clone();
+            let t = Instant::now();
+            recover_adjacent_pair(code, left, &mut local);
+            let dt = t.elapsed();
+            timing.sequential += dt;
+            round_max = round_max.max(dt);
+            timing.local_decodes += 1;
+            let right = (left + 1) % params.mu;
+            for p in params.local_support(left).into_iter().chain(params.local_support(right)) {
+                if state[p].is_none() {
+                    state[p] = local[p];
+                }
+            }
+        }
+        timing.critical_path += round_max;
+        timing.rounds += 1;
+    }
+    if state.iter().any(Option::is_none) {
+        return Err(BcError::Uncorrectable);
+    }
+    Ok((state.into_iter().map(Option::unwrap).collect(), timing))
 }

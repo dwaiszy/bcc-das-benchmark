@@ -213,6 +213,15 @@ impl KzgLocalCodeScheme {
     }
 
     /// Build a PeerDAS-sized SRS where FK20 is indexed by encoded cells.
+    /// Benchmark accessor: `[1]_2`.
+    pub fn g2_one(&self) -> G2Affine {
+        self.vk.h
+    }
+    /// Benchmark accessor: `[beta^coset_size]_2`.
+    pub fn g2_beta_pow_coset(&self) -> G2Affine {
+        self.beta_h_pow_coset
+    }
+
     pub fn setup_peerdas<R: RngCore>(
         max_degree: usize,
         cell_size: usize,

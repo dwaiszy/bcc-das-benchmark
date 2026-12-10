@@ -8,13 +8,22 @@ fn pad<F: FftField>(coeffs: &[F], len: usize) -> Vec<F> {
     v
 }
 
+/// Product-tree vanishing polynomial: O(e log^2 e) instead of O(e^2).
 fn vanishing_poly_coeffs<F: FftField>(points: &[F]) -> Vec<F> {
-    let mut poly = DensePolynomial::from_coefficients_vec(vec![F::one()]);
-    for &p in points {
-        let factor = DensePolynomial::from_coefficients_vec(vec![-p, F::one()]);
-        poly = &poly * &factor;
+    if points.is_empty() {
+        return vec![F::one()];
     }
-    poly.coeffs
+    let mut layer: Vec<DensePolynomial<F>> = points
+        .iter()
+        .map(|&p| DensePolynomial::from_coefficients_vec(vec![-p, F::one()]))
+        .collect();
+    while layer.len() > 1 {
+        layer = layer
+            .chunks(2)
+            .map(|pair| if pair.len() == 2 { &pair[0] * &pair[1] } else { pair[0].clone() })
+            .collect();
+    }
+    layer.pop().unwrap().coeffs
 }
 
 fn recover_message_coeffs<F: FftField>(
@@ -73,7 +82,7 @@ pub(crate) fn fft_erasure_decode_coeffs<F: FftField>(
     recover_message_coeffs(domain, k0, offset, received)
 }
 
-pub(crate) fn find_offset_outside_domain<F: FftField>(domain: &Radix2EvaluationDomain<F>) -> F {
+pub fn find_offset_outside_domain<F: FftField>(domain: &Radix2EvaluationDomain<F>) -> F {
     let mut candidate = F::from(2u64);
     let mut next = 3u64;
     while domain.evaluate_vanishing_polynomial(candidate).is_zero() {

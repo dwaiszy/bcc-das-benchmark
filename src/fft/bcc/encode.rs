@@ -116,6 +116,28 @@ impl<F: FftField> FftBlockCirculantCode<F> {
         Ok((codeword, local_polys))
     }
 
+    /// Interpolate arc `i`'s polynomial from only its two data blocks
+    /// (block `i` and block `i+1`), as a party that builds one arc would.
+    pub fn interpolate_arc_from_blocks(&self, i: usize, block_i: &[F], block_next: &[F]) -> Vec<F> {
+        let params = *self.params();
+        assert_eq!(block_i.len(), params.omega);
+        assert_eq!(block_next.len(), params.omega);
+        let (a, b) = if i.is_multiple_of(2) { (block_i, block_next) } else { (block_next, block_i) };
+        let mut v = vec![F::zero(); params.k0()];
+        for k in 0..params.omega {
+            v[2 * k] = a[k];
+            v[2 * k + 1] = b[k];
+        }
+        self.points.domain_k0.ifft(&v)
+    }
+
+    /// Encode arc `i` from its two data blocks: returns (coefficients, parity).
+    pub fn encode_arc_from_blocks(&self, i: usize, block_i: &[F], block_next: &[F]) -> (Vec<F>, Vec<F>) {
+        let coeffs = self.interpolate_arc_from_blocks(i, block_i, block_next);
+        let parity = self.compute_parity_from_coeffs(i.is_multiple_of(2), &coeffs);
+        (coeffs, parity)
+    }
+
     /// Places systematic message blocks in an incomplete codeword.
     fn place_message(&self, message: &[F]) -> Result<Vec<Option<F>>, BcError> {
         let params = *self.params();
