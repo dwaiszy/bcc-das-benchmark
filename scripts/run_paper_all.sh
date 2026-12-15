@@ -7,7 +7,9 @@ set -e
 cd "$(dirname "$0")/.."
 cargo build --release --examples
 SNAP=results/prev_$(date +%Y%m%d_%H%M); mkdir -p $SNAP
-cp -r results/kzg_all results/kzg_all_aggregated results/whir_frida_omega8_tuned results/whir_omega16_tuned results/whir_omega32_tuned $SNAP/
+for d in kzg_all kzg_all_aggregated whir_frida_omega8_tuned whir_omega16_tuned whir_omega32_tuned; do
+    if [ -d results/$d ]; then cp -r results/$d $SNAP/; fi   # nothing to keep on a fresh clone
+done
 echo "[$(date +%T)] KZG DAS runs"; ./scripts/run_kzg_all.sh
 echo "[$(date +%T)] KZG overlap check (aggregated opening)"; ./scripts/run_kzg_cons_agg.sh
 echo "[$(date +%T)] WHIR omega=8 + FRIDA"; python3 scripts/run_whir_frida_omega8_tuned.py
