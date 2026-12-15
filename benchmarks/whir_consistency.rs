@@ -16,7 +16,7 @@ use block_circulant_codes::benchmark_config::{
 use block_circulant_codes::das::bcc_whir::{parameters, whir_max_degree};
 use block_circulant_codes::das::core::ErasureCode;
 use block_circulant_codes::das::erasure_code::BccCode;
-use block_circulant_codes::pcs::whir::{WhirCommitment, WhirField, WhirLocalCodeScheme, WhirProof};
+use block_circulant_codes::pcs::whir::{WhirBatchScheme, WhirCommitment, WhirField, WhirLocalCodeScheme, WhirProof};
 use block_circulant_codes::BcParams;
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -248,6 +248,78 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "consistency reps={reps} quotient_ms={qm:.6} commit_q_ms={cm:.6} hash_ms={hm:.6} open_at_r_ms={om:.6} prover_total_ms={:.6} verify_ms={vm:.6} com_q_bytes={} values_bytes={} proof_bytes={} extra_bytes={}",
         qm + cm + hm + om, sizes.0, sizes.1, sizes.2, sizes.0 + sizes.1 + sizes.2
+    );
+
+    // ---------- Same check, with the mu quotients committed in ONE batched WHIR commitment ----------
+    // The quotients exist only for this check, so they can share one Merkle tree (WHIR batch_size = mu)
+    // and be opened at r by a single WHIR proof. The arc polynomials f_i keep their own commitments
+    // (needed for per-arc sampling and repair) and are still opened at r one by one.
+    let bscheme = WhirBatchScheme::try_setup(whir_max_degree(params), &parameters(), mu)?;
+    let (mut b_quot, mut b_comq, mut b_hash, mut b_open, mut b_ver) = (vec![], vec![], vec![], vec![], vec![]);
+    let mut bsizes = (0usize, 0usize, 0usize, 0usize);
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        let quots: Vec<_> = (0..mu).map(|i| {
+            let d = &polys[i] - &polys[(i + 1) % mu];
+            let mut c = d.coeffs.clone();
+            c.resize(k0, WhirField::zero());
+            let (lo, hi) = c.split_at(omega);
+            assert!(lo.iter().zip(hi).all(|(l, h)| *l + cs[i] * h == WhirField::zero()), "nonzero remainder");
+            ark_poly::univariate::DensePolynomial::from_coefficients_slice(hi)
+        }).collect();
+        let quot_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        let (qcom, qstate) = pool.install(|| bscheme.commit(&quots))?;
+        let comq_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let derive_r = |q: &WhirCommitment| {
+            let mut h = blake3::Hasher::new();
+            for c in commitments.iter().copied().chain(std::iter::once(q)) {
+                h.update(&c.transcript_bytes());
+            }
+            let mut rng = rand::rngs::StdRng::from_seed(*h.finalize().as_bytes());
+            WhirField::rand(&mut rng)
+        };
+        let t0 = Instant::now();
+        let r = derive_r(&qcom);
+        let hash_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        let ys: Vec<WhirField> = polys.iter().map(|f| ark_poly::Polynomial::evaluate(f, &r)).collect();
+        let zs: Vec<WhirField> = quots.iter().map(|g| ark_poly::Polynomial::evaluate(g, &r)).collect();
+        let mut pf = Vec::with_capacity(mu);
+        for i in 0..mu {
+            pf.push(pcs.open_all_with_evaluations_checked_timed(states[i], &[r], &[ys[i]])?.0);
+        }
+        let pq = bscheme.open_at(&qstate, r, &zs)?;
+        let open_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        assert_eq!(derive_r(&qcom), r);
+        for i in 0..mu {
+            pcs.verify_all_checked(commitments[i], &[r], &[ys[i]], &pf[i])?;
+        }
+        bscheme.verify_at(&qcom, r, &zs, &pq)?;
+        for i in 0..mu {
+            let zr = r.pow([omega as u64]) - cs[i];
+            assert_eq!(ys[i] - ys[(i + 1) % mu], zr * zs[i], "consistency identity");
+        }
+        let ver_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        b_quot.push(quot_ms); b_comq.push(comq_ms); b_hash.push(hash_ms); b_open.push(open_ms); b_ver.push(ver_ms);
+        bsizes = (
+            qcom.compressed_size(),
+            2 * mu * 16,
+            pf.iter().map(|p| p.compressed_size()).sum(),
+            pq.compressed_size(),
+        );
+    }
+    let (qm, cm, hm, om, vm) = (med(b_quot), med(b_comq), med(b_hash), med(b_open), med(b_ver));
+    println!(
+        "consistency_batched reps={reps} quotient_ms={qm:.6} commit_q_ms={cm:.6} hash_ms={hm:.6} open_at_r_ms={om:.6} prover_total_ms={:.6} verify_ms={vm:.6} com_q_bytes={} values_bytes={} proof_f_bytes={} proof_q_bytes={} proof_bytes={} extra_bytes={}",
+        qm + cm + hm + om, bsizes.0, bsizes.1, bsizes.2, bsizes.3, bsizes.2 + bsizes.3,
+        bsizes.0 + bsizes.1 + bsizes.2 + bsizes.3
     );
     Ok(())
 }

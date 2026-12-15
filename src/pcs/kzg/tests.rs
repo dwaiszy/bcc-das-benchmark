@@ -11,6 +11,34 @@ mod tests {
     use ark_std::test_rng;
 
     #[test]
+    fn fk20_coset_openings_verify_at_every_domain_point() {
+        use crate::pcs::OpeningPoint;
+        let mut rng = test_rng();
+        // (max_degree, domain, coset): whole-domain, two cosets, BCC-like omega cosets.
+        for (deg, n, coset) in [(7, 32, None), (7, 16, Some(8)), (15, 64, Some(8)), (63, 128, None)] {
+            let pcs = match coset {
+                None => KzgArcPcs::setup_fk20(deg, n, &mut test_rng()).unwrap(),
+                Some(c) => KzgArcPcs::setup_fk20_cosets(deg, n, c, &mut test_rng()).unwrap(),
+            };
+            let poly = UniPoly::from_coefficients_vec((0..=deg).map(|_| Fr::rand(&mut rng)).collect());
+            let (commitment, state) = pcs.commit(&poly.coeffs).unwrap();
+            let domain = Radix2EvaluationDomain::<Fr>::new(n).unwrap();
+            // a subset of points (every third index) and the full domain
+            for stride in [3usize, 1] {
+                let points: Vec<_> = (0..n)
+                    .step_by(stride)
+                    .map(|j| OpeningPoint::new(domain.element(j), j))
+                    .collect();
+                let proofs = pcs.precompute_openings(&state, &points).unwrap();
+                for (pt, pf) in points.iter().zip(&proofs) {
+                    let v = poly.evaluate(&pt.point());
+                    pcs.verify(&commitment, pt.point(), v, pf).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn scalar_batch_verification_rejects_each_corrupted_claim() {
         let pcs = KzgArcPcs::setup_fk20(7, 32, &mut test_rng()).unwrap();
         let polys: Vec<_> = (0..3)

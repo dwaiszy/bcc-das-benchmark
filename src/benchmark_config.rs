@@ -90,6 +90,7 @@ pub const MEASURED_RUNS: usize = 10;
 pub const SAMPLING_MODEL: &str = "uniform_with_replacement";
 pub const PROOF_SCOPE_BCC: &str = "full_arc_local_scalar_oracle";
 pub const PROOF_SCOPE_RS2D: &str = "full_row_scalar_oracle";
+pub const PROOF_SCOPE_RS1D: &str = "full_codeword_scalar_oracle";
 pub const PROOF_ORDER: &str = "local_code_then_local_index";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -206,6 +207,33 @@ impl MatchedParameters {
             configured_light_client_count(),
             configured_soundness_bits(),
         )
+    }
+
+    /// 1D-RS (PeerDAS-style) baseline: one RS code of length `n` and
+    /// dimension `k`, so any `k` symbols reconstruct the block.
+    pub fn rs1d_reception_threshold(self) -> usize {
+        self.k
+    }
+
+    pub fn rs1d_withheld_limit(self) -> usize {
+        self.rs1d_reception_threshold() - 1
+    }
+
+    pub fn rs1d_proof_count(self) -> usize {
+        self.n
+    }
+
+    pub fn rs1d_q_min(self) -> usize {
+        minimum_sample_count_from_q_min(
+            self.n,
+            self.rs1d_withheld_limit(),
+            configured_light_client_count(),
+            configured_soundness_bits(),
+        )
+    }
+
+    pub fn rs1d_sample_count(self) -> usize {
+        self.rs1d_q_min()
     }
 
     /// Required scalar samples for the 2D-RS+KZG baseline.

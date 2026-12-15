@@ -19,7 +19,12 @@ pub fn setup(
 ) -> Result<BccKzg, SetupError> {
     let code = BccCode::new(params)?;
     let mut rng = ark_std::test_rng();
-    let pcs = KzgArcPcs::setup_fk20(params.k0() - 1, params.num_eval_points(), &mut rng)?;
+    let pcs = KzgArcPcs::setup_fk20_cosets(
+        params.k0() - 1,
+        params.num_eval_points(),
+        params.omega,
+        &mut rng,
+    )?;
     let config = ProtocolConfig::new(
         code.profile(),
         FieldConfig::Bls12381Scalar,

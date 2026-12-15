@@ -1,0 +1,117 @@
+--- a/benchmarks/kzg_reconstruction.rs
++++ b/benchmarks/kzg_reconstruction.rs
+@@ -1,7 +1,9 @@
+ //! Local repair and 2rho reconstruction for the KZG setting (Table 3):
+ //! BCC[mu=4] vs 2D-RS[n0=128, k0=64] over the BLS12-381 scalar field, k=4096, n=16384.
+ //!
+-//! Set KZG_FIXED_ERASURES=256 to use one erasure count across arc counts.
++//! Set KZG_ERASURE_P=128 to erase p symbols for local repair and 2p for
++//! reconstruction, with the same p at every arc count. For reconstruction,
++//! downloaded_symbols counts the symbols supplied to a node starting with none.
+ //! The main repair comparison uses the same contiguous positions in all
+ //! schemes, and reconstruction uses the same shuffled positions.
+ //!
+@@ -120,14 +122,21 @@
+     let n0 = n.isqrt();
+     assert_eq!(n0 * n0, n);
+     let k0 = n0 / 2;
++    let erasure_p = std::env::var("KZG_ERASURE_P")
++        .ok()
++        .map(|value| value.parse::<usize>().expect("invalid KZG_ERASURE_P"));
+     let fixed_erasures = std::env::var("KZG_FIXED_ERASURES")
+         .ok()
+         .map(|value| value.parse::<usize>().expect("invalid KZG_FIXED_ERASURES"));
+-    if let Some(count) = fixed_erasures {
++    assert!(erasure_p.is_none() || fixed_erasures.is_none(), "set only one erasure override");
++    let fixed_repair_erasures = erasure_p.or(fixed_erasures);
++    if let Some(count) = fixed_repair_erasures {
+         assert!(count > 0 && count % n0 == 0, "repair requires whole 2D-RS rows");
+         assert!(count <= period, "repair must fit in one BCC arc block");
+-        assert!(count <= 2 * rho, "too many erasures for BCC reconstruction");
+-    }
++    }
++    assert!(erasure_p.unwrap_or(0) <= rho, "p must fit within the BCC local redundancy");
++    let reconstruction_erasures = erasure_p.map(|p| 2 * p).or(fixed_erasures).unwrap_or(2 * rho);
++    assert!(reconstruction_erasures <= 2 * rho, "too many erasures for BCC reconstruction");
+     let rs2d = FftTwoDRsCode::<F>::new(n0, k0);
+     let domain = Radix2EvaluationDomain::<F>::new(n0).unwrap();
+     let line = Line { offset: find_offset_outside_domain(&domain), domain, k0 };
+@@ -154,7 +163,7 @@
+     {
+         let lost = mu / 2;
+         let first_erased = lost * period;
+-        let block = first_erased..first_erased + fixed_erasures.unwrap_or(period);
++        let block = first_erased..first_erased + fixed_repair_erasures.unwrap_or(period);
+         let prev = (lost + mu - 1) % mu;
+         let next = (lost + 1) % mu;
+         let needs_previous_arc = block.len() > rho;
+@@ -197,7 +206,7 @@
+         // In fixed mode the same contiguous erasures cover full 2D-RS rows.
+         // Repair each column from k0 symbols in unaffected rows.
+         let lost_rows = block.len() / n0;
+-        let first_lost_row = fixed_erasures.map_or(0, |_| {
++        let first_lost_row = fixed_repair_erasures.map_or(0, |_| {
+             assert_eq!(first_erased % n0, 0, "repair mask must start on a row boundary");
+             first_erased / n0
+         });
+@@ -268,8 +277,12 @@
+ 
+     // ---------------- reconstruction: random erasures ----------------
+     {
+-        let erasure_count = fixed_erasures.unwrap_or(2 * rho);
+-        let scenario = if fixed_erasures.is_some() { "reconstruct_fixed" } else { "reconstruct_2rho" };
++        let erasure_count = reconstruction_erasures;
++        let scenario = match (erasure_p, fixed_erasures) {
++            (Some(_), _) => "reconstruct_2p",
++            (_, Some(_)) => "reconstruct_fixed",
++            _ => "reconstruct_2rho",
++        };
+         let mut all: Vec<usize> = (0..n).collect();
+         all.shuffle(&mut rng);
+         let erased = &all[..erasure_count];
+@@ -279,6 +292,8 @@
+             rb[p] = None;
+             rr[p] = None;
+         }
++        let bcc_downloads = rb.iter().flatten().count();
++        let rs2d_downloads = rr.iter().flatten().count();
+         let (mut one, mut per) = (vec![], vec![]);
+         let mut ld = 0;
+         for _ in 0..=reps {
+@@ -288,7 +303,7 @@
+             per.push(ms(t.critical_path));
+             ld = t.local_decodes;
+         }
+-        println!("{k},{mu},BCC+KZG,{scenario},{erasure_count},{},{ld},{:.3},{:.3},{reps}", n - erasure_count, med(one), med(per));
++        println!("{k},{mu},BCC+KZG,{scenario},{erasure_count},{bcc_downloads},{ld},{:.3},{:.3},{reps}", med(one), med(per));
+         let (mut one, mut per) = (vec![], vec![]);
+         let mut ld = 0;
+         for _ in 0..=reps {
+@@ -298,13 +313,14 @@
+             per.push(crit);
+             ld = d;
+         }
+-        println!("{k},{mu},2D-RS+KZG,{scenario},{erasure_count},{},{ld},{:.3},{:.3},{reps}", n - erasure_count, med(one), med(per));
+-
+-        // 1D-RS: one decode of the length-n code from the same n-2rho received symbols.
++        println!("{k},{mu},2D-RS+KZG,{scenario},{erasure_count},{rs2d_downloads},{ld},{:.3},{:.3},{reps}", med(one), med(per));
++
++        // 1D-RS: one decode of the length-n code with the same erasure mask.
+         let mut r1: Vec<Option<F>> = cw1.iter().map(|&x| Some(x)).collect();
+         for &p in erased {
+             r1[p] = None;
+         }
++        let rs1d_downloads = r1.iter().flatten().count();
+         let mut t = vec![];
+         for _ in 0..=reps {
+             let (out, dt) = line1d.decode(&r1);
+@@ -312,6 +328,6 @@
+             t.push(ms(dt));
+         }
+         let m = med(t);
+-        println!("{k},{mu},1D-RS+KZG,{scenario},{erasure_count},{},1,{m:.3},{m:.3},{reps}", n - erasure_count);
+-    }
+-}
++        println!("{k},{mu},1D-RS+KZG,{scenario},{erasure_count},{rs1d_downloads},1,{m:.3},{m:.3},{reps}");
++    }
++}

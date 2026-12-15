@@ -4,6 +4,7 @@ pub mod bcc_kzg;
 pub mod bcc_whir;
 pub mod core;
 pub mod erasure_code;
+pub mod rs1d_kzg;
 pub mod rs2d_kzg;
 
 pub use core::{

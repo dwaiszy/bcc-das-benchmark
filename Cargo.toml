@@ -58,3 +58,11 @@ path = "benchmarks/pairing_vs_r.rs"
 [[example]]
 name = "kzg_reconstruction"
 path = "benchmarks/kzg_reconstruction.rs"
+
+[[example]]
+name = "selective_repair"
+path = "benchmarks/selective_repair.rs"
+
+[[example]]
+name = "chain_reconstruction"
+path = "benchmarks/chain_reconstruction.rs"

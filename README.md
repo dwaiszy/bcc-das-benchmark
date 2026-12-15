@@ -22,6 +22,7 @@ All comparisons use rate `1/4`, 1,000 light clients, a sampling failure target o
 | Paper comparison | Commands | Output |
 | --- | --- | --- |
 | Section 5.2: BCC+KZG vs 2D-RS+KZG, and the choice of `mu` | `scripts/run_kzg_k4096.sh`, then `python3 scripts/make_table2.py` | `results/kzg_k4096/table_values.json` |
+| Section 5.2 baselines: 1D-RS+KZG (PeerDAS-style), equal-size repair for BCC / 2D-RS (full rows and spread) / 1D-RS at `mu = 4, 16, 64`, and the BCC+WHIR-JB download breakdown at `k = 4096` | `scripts/run_kzg_baselines.sh` | `results/kzg_baselines/{das_rs1d.jsonl,recon.csv,whir_breakdown_k4096.txt}` |
 | Section 5.3: BCC+WHIR-JB with `omega=8` vs FRIDA | `python3 scripts/run_whir_frida_omega8.py`, then `scripts/run_whir_frida_omega8_recon.sh` | `results/whir_frida_omega8/` |
 | Section 5.3: choice of `omega` (`omega=16`) | `python3 scripts/run_whir_omega16.py`, then `scripts/run_whir_omega16_recon.sh` | `results/whir_omega16/` |
 
@@ -36,6 +37,13 @@ python3 scripts/plot_k_scaling.py results/fixed_omega_vs_frida.csv fig2.pdf
 | Section 5.2 | `k=4096`, `n=16384`; BCC `mu=4,16,64`; 2D-RS `128x128` |
 | Section 5.3, `omega=8` | `k=64,256,1024,4096`; `mu=k/8`, `rho=24`, `n0=40` |
 | Section 5.3, `omega=16` | `k=64,256,1024,4096`; `mu=k/16` |
+
+Fields and PCS parameters:
+
+- BCC+KZG and 2D-RS+KZG use the BLS12-381 scalar field.
+- BCC+WHIR-JB uses Goldilocks2. WHIR uses its own internal RS code of rate `1/8` and folding parameter `log2(k0)` (56 queries, Johnson bound, 80-bit security).
+- FRIDA uses Winterfell with Blake3 and 118 FRI queries at every `k`.
+- Input symbols are random 64-bit values.
 
 Every run uses the same input and sample seeds. The prover computes an opening proof for every encoded position, and the commitments and Merkle trees are recomputed in every run.
 

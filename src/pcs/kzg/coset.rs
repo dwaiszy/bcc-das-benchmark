@@ -16,6 +16,65 @@ impl KzgLocalCodeScheme {
 
     /// Compute all coset witnesses with FK20's Toeplitz FFT/ MSM procedure.
     pub fn open_coset_all(&self, poly: &UniPoly) -> Vec<Proof<Bls12_381>> {
+        if self.fk20_m < 2 {
+            return vec![
+                Proof {
+                    w: G1::zero().into_affine(),
+                    random_v: None
+                };
+                self.fk20_m
+            ];
+        }
+        let h = self.fk20_h(poly);
+        let domain_m =
+            Radix2EvaluationDomain::<Fr>::new(self.fk20_m).expect("m must support an FFT domain");
+        G1::normalize_batch(&domain_m.fft(&h))
+            .into_iter()
+            .map(|w| Proof { w, random_v: None })
+            .collect()
+    }
+
+    /// Scalar (coset size 1) FK20 openings at the points of `domain` whose
+    /// indices are listed, computed on cosets of size `coset`.
+    ///
+    /// FK20 yields the vector `h` (length `fk20_m`) such that the opening proof
+    /// at any point `x` is `sum_i h_i x^i`. For the coset `g^c H_s` of the
+    /// domain, with `H_s` its size-`coset` subgroup, `h(g^c w^t)` is the
+    /// size-`coset` FFT of `b_j = sum_{i = j mod s} h_i g^{c i}`.
+    pub fn open_on_cosets(
+        &self,
+        poly: &UniPoly,
+        domain: &Radix2EvaluationDomain<Fr>,
+        coset: usize,
+        indices: impl Iterator<Item = usize>,
+    ) -> std::collections::HashMap<usize, Proof<Bls12_381>> {
+        assert_eq!(self.coset_size, 1, "scalar openings only");
+        let n = domain.size();
+        let step = n / coset;
+        let mut cosets: Vec<usize> = indices.map(|j| j % step).collect();
+        cosets.sort_unstable();
+        cosets.dedup();
+        let h = self.fk20_h(poly);
+        let dom_s = Radix2EvaluationDomain::<Fr>::new(coset).expect("coset domain");
+        let mut out = std::collections::HashMap::with_capacity(cosets.len() * coset);
+        for c in cosets {
+            let gc = domain.element(c);
+            let mut b = vec![G1::zero(); coset];
+            let mut pw = Fr::one();
+            for (i, hi) in h.iter().enumerate() {
+                b[i % coset] += *hi * pw;
+                pw *= gc;
+            }
+            let evals = G1::normalize_batch(&dom_s.fft(&b));
+            for (t, w) in evals.into_iter().enumerate() {
+                out.insert(c + step * t, Proof { w, random_v: None });
+            }
+        }
+        out
+    }
+
+    /// FK20 Toeplitz step: the vector `h` of length `fk20_m`.
+    pub fn fk20_h(&self, poly: &UniPoly) -> Vec<G1> {
         let l = self.coset_size;
         let m = self.fk20_m;
         assert!(
@@ -23,13 +82,7 @@ impl KzgLocalCodeScheme {
             "polynomial does not fit in the encoded FK20 evaluation domain"
         );
         if m < 2 {
-            return vec![
-                Proof {
-                    w: G1::zero().into_affine(),
-                    random_v: None
-                };
-                m
-            ];
+            return vec![G1::zero(); m];
         }
         let n = m * l;
         let mut coeffs = poly.coeffs.clone();
@@ -49,17 +102,9 @@ impl KzgLocalCodeScheme {
         let hext_fft: Vec<G1> = (0..2 * m)
             .map(|j| msm(&tc_fft_t[j], &self.xext_fft_t[j]))
             .collect();
-        let h_full = domain_2m.ifft(&hext_fft);
-        let h = &h_full[..m];
-        let domain_m = Radix2EvaluationDomain::<Fr>::new(m).expect("m must support an FFT domain");
-        domain_m
-            .fft(h)
-            .into_iter()
-            .map(|w| Proof {
-                w: w.into_affine(),
-                random_v: None,
-            })
-            .collect()
+        let mut h_full = domain_2m.ifft(&hext_fft);
+        h_full.truncate(m);
+        h_full
     }
 
     /// Reference implementation: open each coset independently.

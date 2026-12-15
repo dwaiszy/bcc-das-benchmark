@@ -61,6 +61,13 @@ pub enum KzgStrategy {
 pub struct KzgArcPcs {
     inner: KzgLocalCodeScheme,
     strategy: KzgStrategy,
+    /// Same SRS as `inner`, with the FK20 Toeplitz step sized to the
+    /// polynomial (`fk20_m = next_pow2(max_degree + 1)`).
+    fk20: KzgLocalCodeScheme,
+    /// Evaluation domain whose `domain_index` the opening points refer to.
+    eval_domain: Radix2EvaluationDomain<Fr>,
+    /// Size of the cosets of the evaluation domain on which proofs are computed.
+    coset: usize,
 }
 
 pub struct KzgProverState {
@@ -68,16 +75,43 @@ pub struct KzgProverState {
 }
 
 impl KzgArcPcs {
+    /// FK20 openings at every point of a size-`evaluation_domain` domain.
+    /// Proofs are computed on cosets of size `min(domain, next_pow2(deg+1))`.
     pub fn setup_fk20<R: RngCore>(
         max_degree: usize,
         evaluation_domain: usize,
         rng: &mut R,
     ) -> Result<Self, PcsError> {
+        let coset = evaluation_domain.min((max_degree + 1).next_power_of_two());
+        Self::setup_fk20_cosets(max_degree, evaluation_domain, coset, rng)
+    }
+
+    /// FK20 openings computed only on the cosets (of size `coset`) of the
+    /// evaluation domain that contain requested points. BCC uses `coset = omega`,
+    /// so an arc computes proofs for its `n0` positions only.
+    pub fn setup_fk20_cosets<R: RngCore>(
+        max_degree: usize,
+        evaluation_domain: usize,
+        coset: usize,
+        rng: &mut R,
+    ) -> Result<Self, PcsError> {
+        if !coset.is_power_of_two() || coset > evaluation_domain {
+            return Err(PcsError::Setup);
+        }
         let inner = KzgLocalCodeScheme::setup_peerdas(max_degree, 1, evaluation_domain, rng)
             .map_err(|_| PcsError::Setup)?;
+        let fk20 = inner.with_fk20_m((max_degree + 1).next_power_of_two());
+        let eval_domain =
+            Radix2EvaluationDomain::<Fr>::new(evaluation_domain).ok_or(PcsError::Setup)?;
+        if eval_domain.size() != evaluation_domain {
+            return Err(PcsError::Setup);
+        }
         Ok(Self {
             inner,
             strategy: KzgStrategy::Fk20,
+            fk20,
+            eval_domain,
+            coset,
         })
     }
 
@@ -108,11 +142,16 @@ impl ArcPcs<Fr> for KzgArcPcs {
         if self.strategy != KzgStrategy::Fk20 {
             return Err(PcsError::Open);
         }
-        let all = self.inner.open_coset_all(&state.polynomial);
+        let all = self.fk20.open_on_cosets(
+            &state.polynomial,
+            &self.eval_domain,
+            self.coset,
+            points.iter().map(|p| p.domain_index()),
+        );
         points
             .iter()
             .map(|point| {
-                all.get(point.domain_index())
+                all.get(&point.domain_index())
                     .cloned()
                     .ok_or(PcsError::UnsupportedPoint)
             })
@@ -190,7 +229,48 @@ impl ArcPcs<Fr> for KzgArcPcs {
     }
 }
 
+/// FK20 setup data: the SRS Toeplitz FFT, transposed so each column can feed
+/// one MSM directly.
+fn fk20_xext(powers_of_g_slice: &[G1Affine], cs: usize, fk20_m: usize) -> Vec<Vec<G1Affine>> {
+    let mut xext_fft_t: Vec<Vec<G1Affine>> = Vec::new();
+    if fk20_m >= 2 {
+        let domain_2m = Radix2EvaluationDomain::<Fr>::new(2 * fk20_m)
+            .expect("2*fk20_m must support an FFT domain");
+        xext_fft_t = vec![Vec::with_capacity(cs); 2 * fk20_m];
+        for i in 0..cs {
+            // x[j] = powers_of_g[(fk20_m-1-j)*cs - 1 - i] for j=0..fk20_m-2,
+            // then x[fk20_m-1] = identity (P1_INF).
+            let mut x = Vec::with_capacity(fk20_m);
+            for j in 0..fk20_m - 1 {
+                let idx = (fk20_m - 1 - j) * cs - 1 - i;
+                // Zero-pad missing high coefficients in the extended domain.
+                x.push(
+                    powers_of_g_slice
+                        .get(idx)
+                        .map_or_else(G1::zero, |p| p.into_group()),
+                );
+            }
+            x.push(G1::zero());
+            x.resize(2 * fk20_m, G1::zero());
+            let row = domain_2m.fft(&x);
+            let row_affine = G1::normalize_batch(&row);
+            for (j, p) in row_affine.into_iter().take(2 * fk20_m).enumerate() {
+                xext_fft_t[j].push(p);
+            }
+        }
+    }
+    xext_fft_t
+}
+
 impl KzgLocalCodeScheme {
+    /// The same SRS with the FK20 precomputation for a different `fk20_m`.
+    pub(crate) fn with_fk20_m(&self, fk20_m: usize) -> Self {
+        let mut out = self.clone();
+        out.xext_fft_t = fk20_xext(self.powers.powers_of_g.as_ref(), self.coset_size.max(1), fk20_m);
+        out.fk20_m = fk20_m;
+        out
+    }
+
     /// Derive a commitment to a linear combination of committed polynomials.
     /// This is used by RS2D to avoid publishing commitments for extended rows.
     pub fn linear_combination_commitment(
@@ -280,39 +360,8 @@ impl KzgLocalCodeScheme {
             prepared_h: h_affine.into(),
             prepared_beta_h: beta_h.into(),
         };
-        // FK20 setup data: precompute the SRS Toeplitz FFT and store it
-        // transposed so each column can feed one MSM directly.
         let cs = coset_size.max(1);
-        let powers_of_g_slice: &[G1Affine] = powers.powers_of_g.as_ref();
-        let mut xext_fft_t: Vec<Vec<G1Affine>> = Vec::new();
-        if fk20_m >= 2 {
-            let domain_2m = Radix2EvaluationDomain::<Fr>::new(2 * fk20_m)
-                .expect("2*fk20_m must support an FFT domain");
-            xext_fft_t = vec![Vec::with_capacity(cs); 2 * fk20_m];
-            for i in 0..cs {
-                // x[j] = powers_of_g[(fk20_m-1-j)*cs - 1 - i] for j=0..fk20_m-2,
-                // then x[fk20_m-1] = identity (P1_INF).
-                let mut x = Vec::with_capacity(fk20_m);
-                for j in 0..fk20_m - 1 {
-                    let idx = (fk20_m - 1 - j) * cs - 1 - i;
-                    // Zero-pad missing high coefficients in the extended domain.
-                    x.push(
-                        powers_of_g_slice
-                            .get(idx)
-                            .map_or_else(G1::zero, |p| p.into_group()),
-                    );
-                }
-                x.push(G1::zero());
-                x.resize(2 * fk20_m, G1::zero());
-                let row = domain_2m.fft(&x);
-                let row_affine = G1::normalize_batch(&row);
-                // Only the first `2*fk20_m` entries are used downstream.
-                for (j, p) in row_affine.into_iter().take(2 * fk20_m).enumerate() {
-                    xext_fft_t[j].push(p);
-                }
-            }
-        }
-
+        let xext_fft_t = fk20_xext(powers.powers_of_g.as_ref(), cs, fk20_m);
         Ok(KzgLocalCodeScheme {
             powers,
             vk,

@@ -679,6 +679,169 @@ impl WhirLocalCodeScheme {
     }
 }
 
+/// Several polynomials committed together in one WHIR commitment (one Merkle
+/// tree whose leaves hold the values of all of them, `batch_size > 1`), and
+/// opened together at one point by a single WHIR proof. Used for the μ
+/// quotients of the BCC overlap consistency check.
+pub struct WhirBatchState {
+    vectors: Vec<Buffer<WhirField>>,
+    witness: Witness<WhirField, Identity<WhirField>>,
+    commitment_root: WhirHash,
+    commitment_transcript: Arc<TranscriptProof>,
+}
+
+/// A WHIR scheme whose commitments each hold `batch` polynomials.
+pub struct WhirBatchScheme {
+    inner: WhirLocalCodeScheme,
+    batch: usize,
+}
+
+impl WhirBatchScheme {
+    pub fn try_setup(
+        max_degree: usize,
+        parameters: &ProtocolParameters,
+        batch: usize,
+    ) -> Result<Self, WhirAdapterError> {
+        if batch == 0 {
+            return Err(WhirAdapterError::UnsupportedSetup);
+        }
+        let mut parameters = parameters.clone();
+        parameters.batch_size = batch;
+        Ok(Self {
+            inner: WhirLocalCodeScheme::try_setup(max_degree, &parameters)?,
+            batch,
+        })
+    }
+
+    pub fn batch(&self) -> usize {
+        self.batch
+    }
+
+    pub fn commit(
+        &self,
+        polynomials: &[WhirUniPoly],
+    ) -> Result<(WhirCommitment, WhirBatchState), WhirAdapterError> {
+        let maximum = 1usize << self.inner.num_vars;
+        if polynomials.len() != self.batch {
+            return Err(WhirAdapterError::UnsupportedSetup);
+        }
+        if let Some(p) = polynomials.iter().find(|p| p.coeffs.len() > maximum) {
+            return Err(WhirAdapterError::UnsupportedPolynomial {
+                coefficients: p.coeffs.len(),
+                maximum,
+            });
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let s = &self.inner;
+            let vectors: Vec<Buffer<WhirField>> = polynomials
+                .iter()
+                .map(|p| Buffer::from(coeffs_to_hypercube_evals(&p.coeffs, s.num_vars)))
+                .collect();
+            let refs: Vec<&Buffer<WhirField>> = vectors.iter().collect();
+            let mut prover = ProverState::new_std(&s.domain_separator);
+            let witness = s.params.commit(&mut prover, &refs);
+            let transcript = Arc::new(prover.proof());
+            let mut verifier = VerifierState::new_std(&s.domain_separator, &transcript);
+            let commitment_root: WhirHash = verifier
+                .prover_message()
+                .expect("WHIR commitment root must be present");
+            let mut verifier = VerifierState::new_std(&s.domain_separator, &transcript);
+            let inner = s
+                .params
+                .receive_commitment(&mut verifier)
+                .expect("WHIR must parse its own commitment transcript");
+            (
+                WhirCommitment {
+                    inner,
+                    transcript: Arc::clone(&transcript),
+                },
+                WhirBatchState {
+                    vectors,
+                    witness,
+                    commitment_root,
+                    commitment_transcript: transcript,
+                },
+            )
+        }))
+        .map_err(|_| WhirAdapterError::BackendFailure)
+    }
+
+    /// One proof that the i-th committed polynomial evaluates to `values[i]`
+    /// at `point`, for every i.
+    pub fn open_at(
+        &self,
+        state: &WhirBatchState,
+        point: WhirField,
+        values: &[WhirField],
+    ) -> Result<WhirProof, WhirAdapterError> {
+        if values.len() != self.batch {
+            return Err(WhirAdapterError::ClaimLengthMismatch {
+                points: self.batch,
+                values: values.len(),
+            });
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let s = &self.inner;
+            let mut prover = ProverState::new_std(&s.domain_separator);
+            prover.prover_message(&state.commitment_root);
+            for p in &state.witness.out_of_domain.points {
+                let replayed: WhirField = prover.verifier_message();
+                debug_assert_eq!(replayed, *p);
+            }
+            for row in state.witness.out_of_domain.rows() {
+                for value in row {
+                    prover.prover_message(value);
+                }
+            }
+            let forms = vec![Box::new(MultilinearExtension::new(whir_point(point, s.num_vars)))
+                as Box<dyn LinearForm<WhirField>>];
+            let refs: Vec<&Buffer<WhirField>> = state.vectors.iter().collect();
+            let _ = s.params.prove(
+                &mut prover,
+                &refs,
+                vec![&state.witness],
+                forms,
+                Buffer::from(values),
+            );
+            WhirProof::from_full_timed(prover.proof(), &state.commitment_transcript)
+                .map(|(proof, _, _)| proof)
+        }))
+        .map_err(|_| WhirAdapterError::BackendFailure)?
+    }
+
+    pub fn verify_at(
+        &self,
+        commitment: &WhirCommitment,
+        point: WhirField,
+        values: &[WhirField],
+        proof: &WhirProof,
+    ) -> Result<(), WhirAdapterError> {
+        if values.len() != self.batch {
+            return Err(WhirAdapterError::InvalidProof);
+        }
+        let s = &self.inner;
+        let ok = catch_unwind(AssertUnwindSafe(|| {
+            let transcript = match proof.with_prefix(&commitment.transcript) {
+                Some(t) => t,
+                None => return false,
+            };
+            let mut verifier = VerifierState::new_std(&s.domain_separator, &transcript);
+            let parsed = match s.params.receive_commitment(&mut verifier) {
+                Ok(parsed) if parsed == commitment.inner => parsed,
+                _ => return false,
+            };
+            let claim = match s.params.verify(&mut verifier, &[&parsed], values) {
+                Ok(claim) => claim,
+                Err(_) => return false,
+            };
+            let form = MultilinearExtension::new(whir_point(point, s.num_vars));
+            claim.verify(std::iter::once(&form as &dyn LinearForm<WhirField>)).is_ok()
+        }))
+        .unwrap_or(false);
+        ok.then_some(()).ok_or(WhirAdapterError::InvalidProof)
+    }
+}
+
 fn validate_claim_shape(
     points: &[WhirField],
     values: &[WhirField],
@@ -801,6 +964,120 @@ mod tests {
             batch_size: 1,
             hash_id: AvailableHash::Blake3.hash_id(),
         }
+    }
+
+    /// Experiment (run with --ignored --nocapture): size of ONE WHIR proof opening g separately
+    /// committed polynomials at a common point, when the g commitments share one transcript,
+    /// against g single-polynomial proofs. Same parameters as BCC+WHIR-JB (80-bit, degree < 16).
+    #[test]
+    #[ignore]
+    fn experiment_multi_commitment_batch_size() {
+        use super::*;
+        use whir::algebra::linear_form::Evaluate;
+        let parameters = parameters(80);
+        let s = WhirLocalCodeScheme::setup(15, &parameters);
+        let single = {
+            let p = WhirUniPoly::from_coefficients_vec((0..16).map(|j| WhirField::from(j as u64 + 3)).collect());
+            let (_c, st) = s.commit(&p);
+            let r = WhirField::from(987654321_u64);
+            s.open_all(&st, &[r]).compressed_size()
+        };
+        println!("single_proof_bytes={single}");
+        for g in [1usize, 2, 4, 8, 16, 32, 64, 128] {
+            let vectors: Vec<Buffer<WhirField>> = (0..g)
+                .map(|i| {
+                    let c: Vec<WhirField> = (0..16).map(|j| WhirField::from((i * 131 + j * 17 + 5) as u64)).collect();
+                    Buffer::from(coeffs_to_hypercube_evals(&c, s.num_vars))
+                })
+                .collect();
+            let refs: Vec<&Buffer<WhirField>> = vectors.iter().collect();
+            // commitments only, in one shared transcript
+            let mut pc = ProverState::new_std(&s.domain_separator);
+            for v in &refs {
+                let _ = s.params.commit(&mut pc, &[*v]);
+            }
+            let prefix = pc.proof();
+            // commitments + one batched opening at r
+            let mut prover = ProverState::new_std(&s.domain_separator);
+            let witnesses: Vec<_> = refs.iter().map(|v| s.params.commit(&mut prover, &[*v])).collect();
+            let r = WhirField::from(987654321_u64);
+            let form = MultilinearExtension::new(whir_point(r, s.num_vars));
+            let values: Vec<WhirField> = refs.iter().map(|v| form.evaluate(s.params.embedding(), v.to_slice())).collect();
+            let forms = vec![Box::new(MultilinearExtension::new(whir_point(r, s.num_vars))) as Box<dyn LinearForm<WhirField>>];
+            let _ = s.params.prove(&mut prover, &refs, witnesses.iter().collect(), forms, Buffer::from(values.as_slice()));
+            let full = prover.proof();
+            // verify
+            let mut verifier = VerifierState::new_std(&s.domain_separator, &full);
+            let comms: Vec<_> = (0..g).map(|_| s.params.receive_commitment(&mut verifier).unwrap()).collect();
+            let crefs: Vec<_> = comms.iter().collect();
+            let claim = s.params.verify(&mut verifier, &crefs, &values).unwrap();
+            let f2 = MultilinearExtension::new(whir_point(r, s.num_vars));
+            assert!(claim.verify(std::iter::once(&f2 as &dyn LinearForm<WhirField>)).is_ok());
+            let (proof, _, _) = WhirProof::from_full_timed(full, &prefix).unwrap();
+            let b = proof.compressed_size();
+            println!("g={g} batched_proof_bytes={b} per_poly={:.1} vs_separate={}", b as f64 / g as f64, g * single);
+        }
+    }
+
+    /// Prints the WHIR configuration for given overrides (run with --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn experiment_print_config() {
+        // (rate, pow, fold, max_degree): the tuned settings for omega = 8 (k0 = 16) and omega = 16 (k0 = 32)
+        for (rate, pow, fold, deg) in [(3usize, 0usize, 4usize, 15usize), (3, 0, 5, 31), (3, 0, 6, 63)] {
+            let mut p = parameters(80);
+            p.starting_log_inv_rate = rate;
+            p.pow_bits = pow;
+            p.folding_factor = fold;
+            p.initial_folding_factor = fold;
+            let s = super::WhirLocalCodeScheme::setup(deg, &p);
+            println!("=== rate 2^-{rate} pow {pow} fold {fold}\n{}", s.params);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn experiment_rate_vs_proof_size() {
+        for (deg, fold) in [(15usize, 4usize), ((1usize << 16) - 1, 4)] {
+            for rate in 1..=5usize {
+                let mut p = parameters(80);
+                p.starting_log_inv_rate = rate;
+                p.pow_bits = 0;
+                p.folding_factor = fold;
+                p.initial_folding_factor = fold;
+                let s = super::WhirLocalCodeScheme::setup(deg, &p);
+                let poly = WhirUniPoly::from_coefficients_vec(
+                    (0..=deg).map(|j| { let mut x = (j as u64 + 1).wrapping_mul(0x9E3779B97F4A7C15); x ^= x >> 29; x = x.wrapping_mul(0xBF58476D1CE4E5B9); x ^= x >> 32; WhirField::from(x) }).collect(),
+                );
+                let (_c, st) = s.commit(&poly);
+                let proof = s.open(&st, WhirField::from(987654321_u64));
+                println!("EXP deg={} rate=1/{} compressed={} uncompressed={}", deg + 1, 1 << rate, proof.serialized.len(), proof.uncompressed_len);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_commitment_opens_all_polynomials_at_one_point() {
+        use super::WhirBatchScheme;
+        let parameters = parameters(40);
+        let batch = 4;
+        let scheme = WhirBatchScheme::try_setup(15, &parameters, batch).unwrap();
+        let polys: Vec<WhirUniPoly> = (0..batch)
+            .map(|i| {
+                WhirUniPoly::from_coefficients_vec(
+                    (0..8).map(|j| WhirField::from((i * 31 + j * 7 + 1) as u64)).collect(),
+                )
+            })
+            .collect();
+        let (commitment, state) = scheme.commit(&polys).unwrap();
+        let r = WhirField::from(12345_u64);
+        let values: Vec<WhirField> = polys.iter().map(|p| p.evaluate(&r)).collect();
+        let proof = scheme.open_at(&state, r, &values).unwrap();
+        assert!(scheme.verify_at(&commitment, r, &values, &proof).is_ok());
+        let mut wrong = values.clone();
+        wrong[2] += WhirField::from(1_u64);
+        assert!(scheme.verify_at(&commitment, r, &wrong, &proof).is_err());
+        assert!(scheme.verify_at(&commitment, r + WhirField::from(1_u64), &values, &proof).is_err());
     }
 
     #[test]

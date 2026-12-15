@@ -11,14 +11,14 @@ use rand::{rngs::StdRng, RngCore, SeedableRng};
 use block_circulant_codes::BcParams;
 use block_circulant_codes::benchmark_config::{
     MEASURED_RUNS, MasterInput, MasterSampleSet, MatchedParameters,
-    OMEGAS, PROOF_ORDER, PROOF_SCOPE_BCC, PROOF_SCOPE_RS2D,
+    OMEGAS, PROOF_ORDER, PROOF_SCOPE_BCC, PROOF_SCOPE_RS1D, PROOF_SCOPE_RS2D,
     WARMUP_RUNS,
     configured_light_client_count, configured_soundness_bits,
     configured_seed, hex, proposer_threads,
 };
 use block_circulant_codes::das::{
     BlockId, ErasureCode, PreparedBlock, SetupArtifacts, bcc_kzg, bcc_whir,
-    rs2d_kzg,
+    rs1d_kzg, rs2d_kzg,
 };
 use block_circulant_codes::das::erasure_code::{BccCode, Rs2dCode};
 use block_circulant_codes::pcs::ArcPcs;
@@ -81,6 +81,7 @@ impl Row {
             .security_bits
             .map_or_else(|| "null".into(), |v| v.to_string());
         let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let g = geometry(self.p, self.meta.proof_scope);
         let total = self.encode + self.commit + self.open;
         // A verifier needs the published commitment metadata plus the sampled
         // values, response metadata, and opening proofs.
@@ -115,34 +116,14 @@ impl Row {
             self.p.n,
             self.p.mu,
             self.p.rho,
-            if self.meta.proof_scope == PROOF_SCOPE_BCC {
-                self.p.bcc_k0
-            } else {
-                self.p.rs2d_k0
-            },
-            if self.meta.proof_scope == PROOF_SCOPE_BCC {
-                self.p.bcc_n0
-            } else {
-                self.p.rs2d_n0
-            },
+            g.local_k,
+            g.local_n,
             sampling_model(),
             configured_light_client_count(),
             configured_soundness_bits(),
-            if self.meta.proof_scope == PROOF_SCOPE_BCC {
-                self.p.bcc_reception_threshold()
-            } else {
-                self.p.rs2d_reception_threshold()
-            },
-            if self.meta.proof_scope == PROOF_SCOPE_BCC {
-                self.p.bcc_q_min()
-            } else {
-                self.p.rs2d_q_min()
-            },
-            if self.meta.proof_scope == PROOF_SCOPE_BCC {
-                self.p.bcc_withheld_limit()
-            } else {
-                self.p.rs2d_withheld_limit()
-            },
+            g.threshold,
+            g.q_min,
+            g.withheld,
             self.samples.len(),
             ix,
             self.sample_seed,
@@ -176,6 +157,52 @@ impl Row {
             download + self.request_bytes,
             self.proof_oracle_bytes
         )
+    }
+}
+
+/// Code geometry for one proof scope: local dimension, local length, number of
+/// local codes, reconstruction threshold, Q_min, withheld limit, proof count.
+struct Geometry {
+    local_k: usize,
+    local_n: usize,
+    local_codes: usize,
+    threshold: usize,
+    q_min: usize,
+    withheld: usize,
+    proofs: usize,
+}
+
+fn geometry(p: MatchedParameters, scope: &str) -> Geometry {
+    if scope == PROOF_SCOPE_BCC {
+        Geometry {
+            local_k: p.bcc_k0,
+            local_n: p.bcc_n0,
+            local_codes: p.mu,
+            threshold: p.bcc_reception_threshold(),
+            q_min: p.bcc_q_min(),
+            withheld: p.bcc_withheld_limit(),
+            proofs: p.bcc_proof_count(),
+        }
+    } else if scope == PROOF_SCOPE_RS1D {
+        Geometry {
+            local_k: p.k,
+            local_n: p.n,
+            local_codes: 1,
+            threshold: p.rs1d_reception_threshold(),
+            q_min: p.rs1d_q_min(),
+            withheld: p.rs1d_withheld_limit(),
+            proofs: p.rs1d_proof_count(),
+        }
+    } else {
+        Geometry {
+            local_k: p.rs2d_k0,
+            local_n: p.rs2d_n0,
+            local_codes: p.rs2d_n0,
+            threshold: p.rs2d_reception_threshold(),
+            q_min: p.rs2d_q_min(),
+            withheld: p.rs2d_withheld_limit(),
+            proofs: p.rs2d_proof_count(),
+        }
     }
 }
 
@@ -220,16 +247,8 @@ where
     if transcript.sampled_indices() != samples {
         return Err("V2 changed the sample set".into());
     }
-    let local_n = if meta.proof_scope == PROOF_SCOPE_BCC {
-        p.bcc_n0
-    } else {
-        p.rs2d_n0
-    };
-    let local_code_count = if meta.proof_scope == PROOF_SCOPE_BCC {
-        p.mu
-    } else {
-        p.rs2d_n0
-    };
+    let g = geometry(p, meta.proof_scope);
+    let (local_n, local_code_count, expected) = (g.local_n, g.local_codes, g.proofs);
     let counts = b.dispersal.local_opening_counts().collect::<Vec<_>>();
     if counts.len() != local_code_count || counts.iter().any(|&n| n != local_n) {
         return Err(format!(
@@ -238,11 +257,6 @@ where
         )
         .into());
     }
-    let expected = if meta.proof_scope == PROOF_SCOPE_BCC {
-        p.bcc_proof_count()
-    } else {
-        p.rs2d_proof_count()
-    };
     if b.dispersal.opening_count() != expected {
         return Err(format!(
             "{} returned {} proofs, expected {expected}",
@@ -318,16 +332,19 @@ fn one_geometry(p: MatchedParameters, run: usize) -> Result<Vec<Row>, Box<dyn Er
     let block = BlockId::new([0x73; 32]);
     let bcc_sample_count = env_n("DAS_BENCH_BCC_SAMPLES", p.bcc_sample_count());
     let rs2d_sample_count = env_n("DAS_BENCH_RS2D_SAMPLES", p.rs2d_sample_count());
+    let rs1d_sample_count = env_n("DAS_BENCH_RS1D_SAMPLES", p.rs1d_sample_count());
     if bcc_sample_count == 0
         || rs2d_sample_count == 0
         || bcc_sample_count > p.n
         || rs2d_sample_count > p.n
+        || rs1d_sample_count == 0
+        || rs1d_sample_count > p.n
     {
         return Err("sample counts must be between 1 and n".into());
     }
     let sample_set = sample_set(
         p.n,
-        bcc_sample_count.max(rs2d_sample_count),
+        bcc_sample_count.max(rs2d_sample_count).max(rs1d_sample_count),
         configured_seed("DAS_BENCH_SAMPLE_SEED"),
     );
     let mut rows = Vec::new();
@@ -416,6 +433,35 @@ fn one_geometry(p: MatchedParameters, run: usize) -> Result<Vec<Row>, Box<dyn Er
                 proof_encoding: "compressed-g1-witness",
             },
             sample_set.prefix(rs2d_sample_count),
+            &input,
+            &sample_set,
+            run,
+        )?);
+    }
+    if selected("rs1d-kzg") {
+        let started = Instant::now();
+        let a = rs1d_kzg::setup(p.n, p.k, rs1d_sample_count, proposer_threads())?;
+        let s = started.elapsed();
+        let committed = a.proposer.commit(block, &bls)?;
+        let encoded = a.proposer.encode(committed)?;
+        let b = a.proposer.open(encoded)?;
+        rows.push(finish(
+            &a,
+            &b,
+            s,
+            p,
+            Meta {
+                scheme: "rs1d-kzg",
+                field: "bls12-381-scalar",
+                pcs: "kzg-fk20",
+                security_bits: Some(128),
+                security_parameters: "benchmark-only SRS; algebraic group model",
+                status: "benchmark",
+                proof_scope: PROOF_SCOPE_RS1D,
+                verifier_threads: 1,
+                proof_encoding: "compressed-g1-witness",
+            },
+            sample_set.prefix(rs1d_sample_count),
             &input,
             &sample_set,
             run,

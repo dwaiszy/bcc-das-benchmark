@@ -1,7 +1,8 @@
 # Section 5.3: builds results/fixed_omega_vs_frida.csv (Fig. 2 data, omega=8 vs FRIDA, plus the omega=16 rows)
 # and results/whir_omega16/omega16.csv from the raw runs of the run_whir_* scripts. Medians over 10 runs.
 # BCC prover = encode + commit + opening proofs for every position + overlap consistency check.
-# BCC verification and download include the overlap consistency check.
+# BCC verification and download include the overlap consistency check, with the mu quotients
+# committed in one batched WHIR commitment and opened at r by one proof (consistency_batched_*).
 # FRIDA repair/reconstruction = RS decoding from k symbols (no locality), mean of the two RS timings.
 import csv, os, statistics as st
 R = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "results")
@@ -25,9 +26,9 @@ def bcc_row(rows, rec, omega, k):
             "repair_ms": round(rc(rec, k, "repair_one_arc_block", "bcc_seq_ms"), 2),
             "reconstruct_ms": round(rc(rec, k, "random_2rho_erasures", "bcc_dist_ms"), 2),
             "reconstruct_one_node_ms": round(rc(rec, k, "random_2rho_erasures", "bcc_seq_ms"), 2),
-            "per_client_kib": round(med(b, lambda x: (F(x, "scalar_opening_total_lc_bytes") + F(x, "consistency_extra_bytes")) / 1024), 1),
-            "prover_ms": round(med(b, lambda x: F(x, "encode_ms") + F(x, "commit_ms") + F(x, "full_opening_full_opening_ms") + F(x, "consistency_prover_total_ms")), 1),
-            "verify_ms": round(med(b, lambda x: F(x, "scalar_opening_verify_ms") + F(x, "consistency_verify_ms")), 2)}
+            "per_client_kib": round(med(b, lambda x: (F(x, "scalar_opening_total_lc_bytes") + F(x, "consistency_batched_extra_bytes")) / 1024), 1),
+            "prover_ms": round(med(b, lambda x: F(x, "encode_ms") + F(x, "commit_ms") + F(x, "full_opening_full_opening_ms") + F(x, "consistency_batched_prover_total_ms")), 1),
+            "verify_ms": round(med(b, lambda x: F(x, "scalar_opening_verify_ms") + F(x, "consistency_batched_verify_ms")), 2)}
 
 def frida_row(rows, rec, k):
     f = [x for x in rows if x["scheme"] == "f" and x["k"] == str(k)]
@@ -40,8 +41,9 @@ def frida_row(rows, rec, k):
             "verify_ms": round(med(f, lambda x: F(x, "lc_cold_verify_mean_ms")), 3)}
 
 K = (64, 256, 1024, 4096)
-rows8, rec8 = load("whir_frida_omega8")
-rows16, rec16 = load("whir_omega16")
+SUF = os.environ.get("WHIR_RESULTS_SUFFIX", "")  # "_tuned": WHIR internal rate 1/8, one-step folding
+rows8, rec8 = load("whir_frida_omega8" + SUF)
+rows16, rec16 = load("whir_omega16" + SUF)
 w8 = [bcc_row(rows8, rec8, 8, k) for k in K]
 w16 = [bcc_row(rows16, rec16, 16, k) for k in K]
 fr = [frida_row(rows8, rec8, k) for k in K]
@@ -50,8 +52,8 @@ w16x = []
 for r in w16:
     b = [x for x in rows16 if x["scheme"] == "b" and x["k"] == str(r["k"])]
     w16x.append(dict(r, runs=len(b), hdr=round(med(b, lambda x: F(x, "header_bytes")))))
-for path, data, cols in [(os.path.join(R, "whir_omega16", "omega16.csv"), w16x, COLS + ["runs", "hdr"]),
-                         (os.path.join(R, "fixed_omega_vs_frida.csv"), w8 + w16 + fr, COLS)]:
+for path, data, cols in [(os.path.join(R, "whir_omega16" + SUF, "omega16.csv"), w16x, COLS + ["runs", "hdr"]),
+                         (os.path.join(R, f"fixed_omega_vs_frida{SUF}.csv"), w8 + w16 + fr, COLS)]:
     with open(path, "w", newline="") as h:
         w = csv.DictWriter(h, fieldnames=cols); w.writeheader(); w.writerows(data)
-print(open(os.path.join(R, "fixed_omega_vs_frida.csv")).read())
+print(open(os.path.join(R, f"fixed_omega_vs_frida{SUF}.csv")).read())

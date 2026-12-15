@@ -24,6 +24,7 @@ pub enum FieldConfig {
 pub enum CodeConfig {
     Bcc(BcParams),
     Rs2d { n0: usize, k0: usize },
+    Rs1d { n: usize, k: usize },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PcsConfig {
@@ -89,6 +90,11 @@ impl ProtocolConfig {
                 encoded.push(2);
                 encoded.extend_from_slice(&(n0 as u64).to_le_bytes());
                 encoded.extend_from_slice(&(k0 as u64).to_le_bytes());
+            }
+            CodeConfig::Rs1d { n, k } => {
+                encoded.push(3);
+                encoded.extend_from_slice(&(n as u64).to_le_bytes());
+                encoded.extend_from_slice(&(k as u64).to_le_bytes());
             }
         }
         encoded.push(match field {

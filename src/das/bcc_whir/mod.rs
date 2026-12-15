@@ -23,14 +23,23 @@ pub fn configured_security_bits() -> usize {
         .unwrap_or(SECURITY_BITS)
 }
 
+fn env_param(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+/// WHIR configuration. The defaults are the ones used in the paper; the
+/// `DAS_WHIR_*` variables override them for parameter-tuning experiments.
 pub fn parameters_with_security(security_level: usize) -> ProtocolParameters {
     ProtocolParameters {
         decoding_regime: DecodingRegime::Johnson,
-        starting_log_inv_rate: 1,
-        initial_folding_factor: 2,
-        folding_factor: 2,
+        starting_log_inv_rate: env_param("DAS_WHIR_LOG_INV_RATE", 1),
+        initial_folding_factor: env_param("DAS_WHIR_INITIAL_FOLD", 2),
+        folding_factor: env_param("DAS_WHIR_FOLD", 2),
         security_level,
-        pow_bits: 0,
+        pow_bits: env_param("DAS_WHIR_POW_BITS", 0),
         batch_size: 1,
         hash_id: AvailableHash::Blake3.hash_id(),
     }
